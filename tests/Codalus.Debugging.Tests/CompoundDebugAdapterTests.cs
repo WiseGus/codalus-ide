@@ -739,6 +739,73 @@ public sealed class CompoundDebugAdapterTests
     }
 
     [Fact]
+    public async Task A_program_that_exited_isnt_paused_for_another_programs_stop()
+    {
+        // Its debugger ends after its exit: in between, a stop elsewhere paused it, the pause failed, and the Debug Console
+        // said "[Partner] Not paused with the other program" after its exit line (macOS CI, run 46863332129).
+        var (compound, api, worker, _) = await ProgramsAsync(breakAll: true, new FakeAdapter([new DapThread(1, "Main Thread")]) { PauseError = new DapException("pause", "The program has exited.") });
+        await using var session = compound;
+        var log = Logged(compound);
+        await worker.RaiseAsync(DapEvents.Exited, new ExitedEvent(7), DapJsonContext.Default.ExitedEvent);
+        await api.RaiseAsync(DapEvents.Stopped, new StoppedEvent("breakpoint", ThreadId: 1), DapJsonContext.Default.StoppedEvent);
+        await Task.Delay(100, Ct);
+        lock (log)
+        {
+            Assert.DoesNotContain(log, l => l.StartsWith("[Worker] Not paused", StringComparison.Ordinal));
+        }
+
+        // Continue: nothing paused, nothing to go on.
+        await compound.ContinueAsync(M, Ct);
+        Assert.False(Requested(worker, "continue 1"));
+    }
+
+    [Fact]
+    public async Task A_program_that_exits_while_it_is_paused_for_another_says_nothing_of_the_pause()
+    {
+        var gate = new TaskCompletionSource();
+        var (compound, api, worker, _) = await ProgramsAsync(breakAll: true, new FakeAdapter([new DapThread(1, "Main Thread")]) { PauseGate = gate.Task, PauseError = new DapException("pause", "The program has exited.") });
+        await using var session = compound;
+        var log = Logged(compound);
+        await api.RaiseAsync(DapEvents.Stopped, new StoppedEvent("breakpoint", ThreadId: 1), DapJsonContext.Default.StoppedEvent);
+        await worker.RaiseAsync(DapEvents.Exited, new ExitedEvent(7), DapJsonContext.Default.ExitedEvent);
+        gate.SetResult(); // the pause, sent before the exit, fails after it
+        await Task.Delay(100, Ct);
+        lock (log)
+        {
+            Assert.DoesNotContain(log, l => l.StartsWith("[Worker] Not paused", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public async Task A_running_program_whose_pause_fails_says_so()
+    {
+        var (compound, api, _, _) = await ProgramsAsync(breakAll: true, new FakeAdapter([new DapThread(1, "Main Thread")]) { PauseError = new DapException("pause", "The pause failed.") });
+        await using var session = compound;
+        var log = Logged(compound);
+        await api.RaiseAsync(DapEvents.Stopped, new StoppedEvent("breakpoint", ThreadId: 1), DapJsonContext.Default.StoppedEvent);
+        await WaitAsync(() =>
+        {
+            lock (log)
+            {
+                return log.Contains("[Worker] Not paused with the other program: The pause failed.");
+            }
+        });
+    }
+
+    private static List<string> Logged(CompoundDebugAdapter compound)
+    {
+        var log = new List<string>();
+        compound.Log += (_, line) =>
+        {
+            lock (log)
+            {
+                log.Add(line);
+            }
+        };
+        return log;
+    }
+
+    [Fact]
     public async Task With_the_setting_off_a_stop_leaves_the_other_programs_running()
     {
         var (compound, api, worker, _) = await ProgramsAsync(breakAll: false);

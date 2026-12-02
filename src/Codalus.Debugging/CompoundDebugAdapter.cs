@@ -385,6 +385,10 @@ public sealed class CompoundDebugAdapter : IDebugAdapter
                 try
                 {
                     adapter = await create(cancellationToken).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        part.ExitCode = null; // the abandoned attempt's program, not the next one's
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -707,7 +711,11 @@ public sealed class CompoundDebugAdapter : IDebugAdapter
 
                 return;
             case DapEvents.Exited when Independent && DebugAdapter.Read(e.Body, Json.ExitedEvent) is { } exited:
-                part.ExitCode = exited.ExitCode;
+                lock (_gate)
+                {
+                    part.ExitCode = exited.ExitCode;
+                }
+
                 if (part.Index == 0)
                 {
                     await RaiseAsync(e.Name, e.Body).ConfigureAwait(false);
@@ -752,7 +760,8 @@ public sealed class CompoundDebugAdapter : IDebugAdapter
 
     /// <summary>
     /// The programs to pause for <paramref name="part"/>'s stop (<see cref="BreakAllOnStop"/>), marked as asked: the
-    /// running ones, but not for a pause (Break All pauses each itself). Under the lock.
+    /// running ones, but not for a pause (Break All pauses each itself). A program that has exited isn't running, though
+    /// its part ends only with its debugger's end after it (macOS CI, run 46863332129). Under the lock.
     /// </summary>
     private List<Part> OthersToBreak(Part part, string? reason)
     {
@@ -761,7 +770,7 @@ public sealed class CompoundDebugAdapter : IDebugAdapter
             return [];
         }
 
-        var others = _parts.Where(p => p != part && !p.Ended && !p.Stopped && !p.Starting && !p.BreakPending && p.Adapter.Capabilities.SupportsBreakWithOtherPrograms).ToList();
+        var others = _parts.Where(p => p != part && !p.Ended && p.ExitCode is null && !p.Stopped && !p.Starting && !p.BreakPending && p.Adapter.Capabilities.SupportsBreakWithOtherPrograms).ToList();
         foreach (var other in others)
         {
             other.BreakPending = true;
@@ -784,14 +793,20 @@ public sealed class CompoundDebugAdapter : IDebugAdapter
                 }
                 catch (Exception ex) when (ex is DapException or DapConnectionLostException or IOException or ObjectDisposedException or InvalidOperationException)
                 {
-                    // Its program is ending, or stopped by itself meanwhile: no pause comes.
+                    // Its program is ending, or stopped by itself meanwhile: no pause comes. A program that exited
+                    // meanwhile has nothing to say: its exit is in the Debug Console already.
+                    bool exited;
                     lock (_gate)
                     {
                         other.BreakPending = false;
                         other.ResumeOnBreak = false;
+                        exited = other.Ended || other.ExitCode is not null;
                     }
 
-                    Log?.Invoke(this, $"[{other.Name}] Not paused with the other program: {ex.Message}");
+                    if (!exited)
+                    {
+                        Log?.Invoke(this, $"[{other.Name}] Not paused with the other program: {ex.Message}");
+                    }
                 }
             });
         }
